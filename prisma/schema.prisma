@@ -1,0 +1,309 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql" // or mysql/sqlite
+  url      = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ==========================================
+// 1. USER & AUTH (Page 2, A1 & Page 1 Roles)
+// ==========================================
+
+enum UserRole {
+  ADMIN
+  STAFF
+}
+
+model User {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  password  String   // Hashed
+  name      String
+  role      UserRole @default(ADMIN)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  sessions  PosSession[] // A user (cashier) handles sessions
+  orders    Order[]      // Orders processed by this user
+  terminals PosTerminal[] // Terminals owned by this user
+}
+
+// ==========================================
+// 2. PRODUCT MANAGEMENT (Page 2, A2)
+// ==========================================
+
+model Category {
+  id          String    @id @default(uuid())
+  name        String
+  color       String?   // Hex code or tailwind class
+  products    Product[]
+}
+
+model Product {
+  id             String   @id @default(uuid())
+  name           String
+  description    String?
+  price          Float
+  unit           String   // e.g., "Piece", "Kg"
+  taxRate        Float    // stored as percentage e.g., 5.0 for 5%
+  isKitchenItem  Boolean  @default(true) // Page 6: "Only products configured to be sent to kitchen"
+  
+  categoryId     String
+  category       Category @relation(fields: [categoryId], references: [id])
+
+  // Relations
+  attributes     ProductAttribute[] // Logic for Variants
+  orderItems     OrderItem[]
+  
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+// Logic for Variants: Attributes (e.g. Size) and Values (e.g. Small, Large)
+model ProductAttribute {
+  id        String   @id @default(uuid())
+  name      String   // e.g., "Pack Size"
+  
+  productId String
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  
+  values    AttributeValue[]
+}
+
+model AttributeValue {
+  id          String           @id @default(uuid())
+  name        String           // e.g., "12 Items"
+  extraPrice  Float            @default(0.0) // Page 2: "Extra prices"
+  
+  attributeId String
+  attribute   ProductAttribute @relation(fields: [attributeId], references: [id], onDelete: Cascade)
+  
+  // Relations: An order item might select specific variant values
+  orderItems  OrderItem[] 
+}
+
+// ==========================================
+// 3. POS CONFIG & TERMINAL (Page 3, A5)
+// ==========================================
+
+// Defines the settings for a physical/logical terminal
+model PosTerminal {
+  id             String  @id @default(uuid())
+  name           String  // e.g., "Main Bar"
+  address        String? // Page 1: Address field
+  phone          String? // Page 1: Phone field
+  
+  // Page 3 A5: "Last closing sale amount" is usually tracked via the latest closed session,
+  // but can be stored here for quick access if required.
+  
+  // Relations
+  floors         Floor[]       // Terminals can see specific floors
+  sessions       PosSession[]
+  paymentMethods PaymentMethod[] // Many-to-Many: Which payments are allowed on this terminal
+  
+  userId         String?
+  user           User?         @relation(fields: [userId], references: [id])
+}
+
+model PaymentMethod {
+  id        String  @id @default(uuid())
+  name      String  // e.g., "Cash", "HDFC Card", "GPay"
+  type      PaymentType 
+  isEnabled Boolean @default(true) // Page 2 A3: Enable/disable toggle
+  upiId     String? // Page 2 A3: "Requires UPI ID" (Only for QR type)
+
+  // Relations
+  terminals PosTerminal[]
+  payments  Payment[]
+}
+
+enum PaymentType {
+  CASH
+  DIGITAL // Bank/Card
+  UPI_QR
+}
+
+// ==========================================
+// 4. FLOOR PLAN (Page 3, A4)
+// ==========================================
+
+model Floor {
+  id          String   @id @default(uuid())
+  name        String   // e.g., "Ground Floor"
+  
+  posTerminalId String?
+  posTerminal   PosTerminal? @relation(fields: [posTerminalId], references: [id])
+
+  tables      Table[]
+}
+
+model Table {
+  id          String  @id @default(uuid())
+  number      String  // "Table 3"
+  seats       Int
+  isActive    Boolean @default(true)
+  status      TableStatus @default(AVAILABLE)
+  
+  // Page 3 A4: "Appointment Resource (optional)" - omitting for simplicity unless needed
+  
+  floorId     String
+  floor       Floor   @relation(fields: [floorId], references: [id], onDelete: Cascade)
+
+  orders      Order[]
+}
+
+enum TableStatus {
+  AVAILABLE
+  OCCUPIED
+  RESERVED
+}
+
+// ==========================================
+// 5. SESSION & ORDERS (Page 3, A5 & Page 6)
+// ==========================================
+
+model PosSession {
+  id             String    @id @default(uuid())
+  startAt        DateTime  @default(now())
+  endAt          DateTime? // Null means session is currently open
+  status         SessionStatus @default(OPEN)
+  
+  openingBalance Float     @default(0.0)
+  closingBalance Float?    // Page 3 A5
+  
+  userId         String
+  user           User      @relation(fields: [userId], references: [id]) // Cashier who opened it
+
+  terminalId     String
+  terminal       PosTerminal @relation(fields: [terminalId], references: [id])
+
+  orders         Order[]
+}
+
+enum SessionStatus {
+  OPEN
+  CLOSED
+}
+
+// ==========================================
+// 6. ORDER FLOW (Page 4, 5, 6)
+// ==========================================
+
+model Order {
+  id            String      @id @default(uuid())
+  orderNumber   String      // Page 3 A6: Auto-created Order Number
+  
+  type          OrderType   @default(DINE_IN)
+  status        OrderStatus @default(DRAFT)
+  kitchenStatus KitchenStatus @default(TO_COOK) // Page 6 B7: Stages
+  
+  totalAmount   Float       @default(0.0)
+  
+  // Token for Self Ordering (Page 3 A6)
+  selfOrderToken String?    @unique 
+
+  createdAt     DateTime    @default(now())
+
+  // Relationships
+  tableId       String?
+  table         Table?      @relation(fields: [tableId], references: [id])
+  
+  sessionId     String
+  session       PosSession  @relation(fields: [sessionId], references: [id])
+
+  userId        String?     // Staff responsible (Cashier)
+  user          User?       @relation(fields: [userId], references: [id])
+
+  customerId    String?
+  customer      Customer?   @relation(fields: [customerId], references: [id])
+
+  items         OrderItem[]
+  payments      Payment[]
+}
+
+// ... (OrderType, OrderStatus, KitchenStatus enums remain unchanged) ...
+
+model Customer {
+  id        String   @id @default(uuid())
+  name      String
+  email     String?
+  phone     String?
+  
+  // Address
+  street1   String?
+  street2   String?
+  city      String?
+  state     String?
+  country   String?  @default("India")
+  zip       String?
+
+  totalSales Float   @default(0.0)
+  orders     Order[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+enum OrderType {
+  DINE_IN
+  SELF_ORDER // Created via token
+}
+
+enum OrderStatus {
+  DRAFT     // Ordering in progress
+  CONFIRMED // Sent to kitchen
+  PAID      // Payment completed
+  CANCELLED
+}
+
+enum KitchenStatus {
+  TO_COOK
+  PREPARING
+  COMPLETED
+}
+
+model OrderItem {
+  id             String   @id @default(uuid())
+  quantity       Int
+  price          Float    // Snapshot of price at time of order
+  isPrepared     Boolean  @default(false) // Page 6: "Clicking item marks it as prepared"
+  
+  orderId        String
+  order          Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  productId      String?
+  product        Product? @relation(fields: [productId], references: [id])
+
+  // Snapshot fields for persistence if product is deleted
+  name           String   @default("Unknown Product")
+  snapshot       Json?    // Stores full product data at time of order
+
+  // If variants are selected (e.g. Size: Large)
+  selectedVariants AttributeValue[] 
+}
+
+// ==========================================
+// 7. PAYMENTS (Page 5, B4/B5)
+// ==========================================
+
+model Payment {
+  id              String   @id @default(uuid())
+  amount          Float
+  transactionDate DateTime @default(now())
+  
+  // For tracking external refs (e.g. UPI Ref ID or Card Auth Code)
+  reference       String?  
+
+  orderId         String
+  order           Order    @relation(fields: [orderId], references: [id])
+
+  methodId        String
+  paymentMethod   PaymentMethod @relation(fields: [methodId], references: [id])
+}
